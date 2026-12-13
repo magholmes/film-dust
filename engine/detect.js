@@ -854,7 +854,7 @@ async function find(ctx, bright) {
       && f.length <= p.flake_elong * f.width && (f.crisp_rel ?? 0.0) >= p.flake_rel
       && f.white >= p.flake_white && nb.length <= p.flake_field && f.z >= p.flake_z * p.seed
       && det <= p.flake_detail && tex <= p.flake_detail + 0.1 && !M.skinLike(f.bg)) {
-      flake = LEARN.probability(f) >= p.flake_learned;
+      flake = LEARN.probability(f, (W * H) / 1e6 >= p.learned_large_mp) >= p.flake_learned;
       if (flake) f.flake = true;
     }
     if (crisp < needCrisp && !(nearWhite && f.white >= 0.45) && !flake) { keepPhoto(f, "not crisp enough for debris on the film (photo detail)"); continue; }
@@ -919,7 +919,7 @@ async function find(ctx, bright) {
     for (const g of gl) {
       const f = feats.get(g), v = f.verdict;
       if ((v !== "defect" && v !== "keep-photo") || f.zone || LEARN.VETO.some((w) => f.why.includes(w))) continue;
-      const pt = LEARN.probability(f);
+      const pt = LEARN.probability(f, (W * H) / 1e6 >= p.learned_large_mp);
       ptree.set(g, pt);
       // not within 80 px of the picture's edge: there the context view sees the film border and the
       // second network reads it as photo (it vetoed real hairs at boy's and Man's film edges). A hair's

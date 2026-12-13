@@ -123,6 +123,14 @@ const DEFAULTS = {
   // on the subject a soft blob over a sharp mark with this many look-alikes around is a highlight (glasses, jewellery)
   subject_soft_field: 3, subject_soft_field_max: 10,
   dilate: 2, exclude_outside: true, sensitivity: 1.0, second_pass: false, second_gain: 1.15,
+  // the learned decision's scanner-scale model (engine/learned.js) from this working-copy size, MP
+  learned_large_mp: 40,
+  // the closer look (pipeline.js): the scan looked at again at closer_gain x the sensitivity; a sharp heal there that the
+  // learned decision gives closer_p or more, closer_apart px or more from every other mark, is healed too. Only on big
+  // scans (res_full_mp and up) judged on a copy of under closer_max_mp: a 102 MP camera scan halved to 25 MP, where specks
+  // shrink under the seeds. On copies of 60-70 MP (280 MP scanner scans halved) what only it finds is grain (z 5-8 grain
+  // clumps on three unseen scans, 2026-12-13), and his answers never covered it there
+  closer_look: true, closer_gain: 1.3, closer_p: 0.9, closer_apart: 12, closer_max_mp: 40,
 };
 
 function params(over = {}) {

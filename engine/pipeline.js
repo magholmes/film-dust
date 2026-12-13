@@ -16,14 +16,14 @@ const { DEFAULTS } = require("./maps");
 // share of the run each stage takes (measured on a 65 MP scan): the plain JS engine, and with the
 // native filters, where the filter-heavy stages shrink most
 const NAT = require("./native");
-const WEIGHTS_JS = { grain: 23, white: 71, black: 33, soft: 40, discs: 4, heal: 3 };
-const WEIGHTS_NATIVE = { grain: 5, white: 17, black: 9, soft: 21, discs: 2, heal: 3 };
+const WEIGHTS_JS = { grain: 23, white: 71, black: 33, soft: 40, discs: 4, closer: 94, heal: 3 };
+const WEIGHTS_NATIVE = { grain: 5, white: 17, black: 9, soft: 21, discs: 2, closer: 22, heal: 3 };
 const WORDS = {
   grain: "measuring the grain", white: "looking for white dust", black: "looking for black dust",
-  soft: "looking for out-of-focus dust", discs: "looking for faint soft dust", heal: "healing",
+  soft: "looking for out-of-focus dust", discs: "looking for faint soft dust", closer: "looking closer for faint dust", heal: "healing",
 };
 
-function makePlan(polarity, passes, healing) {
+function makePlan(polarity, passes, healing, closer = false) {
   const plan = [];
   for (let n = 1; n <= passes; n++) {
     const pols = n === 1 ? (polarity === "auto" || polarity === "both" ? ["white", "black"] : [polarity === "dark" ? "black" : "white"]) : ["white"];
@@ -31,6 +31,7 @@ function makePlan(polarity, passes, healing) {
     for (const p of pols) plan.push([n, p]);
     if (n === 1) plan.push([n, "soft"]);   // the second look is sharp marks only
     if (n === 1 && healing) plan.push([n, "discs"]);
+    if (n === 1 && healing && closer) plan.push([n, "closer"]);
     if (healing) plan.push([n, "heal"]);
     if (!healing) break;
   }
@@ -75,7 +76,11 @@ async function cleanScan(img, W, H, C, opts = {}, hooks = {}) {
   if (opts.scanMp) base.res_scan_mp = opts.scanMp;
   // engine settings for experiments (test/run_scan.js --params '{"learned_lo": 0.5}'); the panel passes none
   if (opts.params) Object.assign(base, opts.params);
-  const plan = makePlan(base.polarity, passes, healing);
+  // the closer look (below): on big scans (res_full_mp by the scan's own size) judged on a copy under closer_max_mp
+  const D0 = Object.assign({}, DEFAULTS, base);
+  const scanMp = Math.max(W * H / 1e6, D0.res_scan_mp || 0);
+  const closerOn = healing && !!D0.closer_look && scanMp >= D0.res_full_mp && (W * H) / 1e6 < D0.closer_max_mp;
+  const plan = makePlan(base.polarity, passes, healing, closerOn);
   const WEIGHTS = NAT.available() ? WEIGHTS_NATIVE : WEIGHTS_JS;
   const weight = (st) => WEIGHTS[st[1]] * (st[0] > 1 ? 0.9 : 1);
   const total = plan.reduce((a, st) => a + weight(st), 0);
@@ -199,6 +204,45 @@ async function cleanScan(img, W, H, C, opts = {}, hooks = {}) {
     report("discs", 1);
     log(`[discs] ${found.cands.length} faint discs found, ${discs.length} to take away${rescued ? ` (${rescued} of the scan's own dust colour${near ? `, ${near} of them small or beside an edge` : ""}${fibreDiscs ? `, ${fibreDiscs} soft fibres` : ""})` : ""}${pop ? `; dust colour from ${pop.sure} discs, ${pop.theta ? `within ${pop.theta} deg` : "a grey scan: colour off"}` : ""}${fibres ? `; ${fibres} soft fibres of that colour` : ""}${tintedTaken ? `; ${tintedTaken} tinted soft lines of that colour` : ""}`);
   }
+  // the closer look: the scan looked at again at closer_gain x the sensitivity (sharp marks only, the first look's
+  // polarity). A heal there that the learned decision gives closer_p or more, that comes within closer_apart px of no mark
+  // of the first look and of no mark the closer look left, and that the scene model doesn't call picture, is healed with
+  // the rest. Every decision of the first look stands. On his ten new negatives (102 MP, judged at 25: each frame scored by models that never
+  // saw it), P 0.9 took 94 of the 150 dust he answered among the marks only sensitivity 1.3 finds, and 1 of their 39 photo.
+  let closer = 0;
+  if (closerOn && r1.polarities.length) {
+    report("closer", 0);
+    const pol1 = r1.polarities.length === 1 ? r1.polarities[0] : "both";
+    const chooks = Object.assign({}, dhooks, { stage: (name, f) => report("closer", name === "grain" ? 0.25 * f : 0.25 + 0.75 * f) });
+    const rc = await detect(img, W, H, C, Object.assign({}, base, { polarity: pol1, sensitivity: (base.sensitivity || 1) * P.closer_gain, soft_path: false, soft_lines: false }), chooks);
+    const e = P.closer_apart, boxed = (m) => Number.isFinite(m.x0) && Number.isFinite(m.x1) && Number.isFinite(m.y0) && Number.isFinite(m.y1);
+    const near = (a, b) => a.x0 - e <= b.x1 && a.x1 + e >= b.x0 && a.y0 - e <= b.y1 && a.y1 + e >= b.y0;
+    const sure = (m) => m.verdict === "defect" && !m.zone && m.kind !== "soft" && m.learned != null && m.learned >= P.closer_p && !m.partner_px && boxed(m);
+    const others = marks.filter(boxed).concat(rc.marks.filter((m) => boxed(m) && !sure(m)));
+    let take = rc.marks.filter((m) => sure(m) && !others.some((o) => near(m, o)));
+    const found = rc.marks.filter((m) => m.verdict === "defect").length, apart = take.length;
+    if (SCN && take.length) {
+      require("./scene").vetoLater(SCN, { marks: take, mask: rc.mask, core: rc.core }, W, H, P0, null);
+      take = take.filter((m) => m.verdict === "defect");
+    }
+    // their pixels: the closer look's core and mask round each (no other mark comes near, so nothing else's)
+    const reach = 2 + P.dilate;
+    for (const m of take) {
+      const x0 = Math.max(0, m.x0 - reach), y0 = Math.max(0, m.y0 - reach), x1 = Math.min(W - 1, m.x1 + reach), y1 = Math.min(H - 1, m.y1 + reach);
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const i = y * W + x;
+          if (rc.mask[i]) r1.mask[i] = 1;
+          if (rc.core[i]) r1.core[i] = 1;
+        }
+      }
+      m.pass = 1; m.closer = true; m.why = "faint dust found on a closer look, the learned decision sure of it";
+      marks.push(m);
+    }
+    closer = take.length;
+    report("closer", 1);
+    log(`[closer] sensitivity x${P.closer_gain}: ${found} heals, ${apart} sure dust and apart from every other mark${apart > closer ? `, ${apart - closer} of them picture by the scene model` : ""}: ${closer} healed too`);
+  }
   // the discs still called dust lose their veil; where that changed the image is kept apart from the patch heals'
   // mask (healLarge must not patch-heal a disc on a large scan), and joins it in the mask the panel shows
   const discBumps = discs.filter((m) => m.verdict === "defect").map((m) => bumps.get(m));
@@ -249,7 +293,7 @@ async function cleanScan(img, W, H, C, opts = {}, hooks = {}) {
   if (fibres) stats.fibres = fibres;
   if (tintedTaken) stats.soft_fibres_tinted = tintedTaken;
   // a scan under res_full_mp: the size guard is on and only clear dust is taken (the panel says so)
-  const scanMp = Math.max(W * H / 1e6, P.res_scan_mp || 0);
+  if (closer) stats.closer = closer;
   if (P.res_guard && scanMp < P.res_full_mp) stats.small_scan = Math.round(scanMp * 10) / 10;
   // mask: everything that changed (the layer's mask); healMask: the patch heals only; discBumps: the veils taken
   // away, for healing a large scan at full size (engine/discs.js subtractFull)
